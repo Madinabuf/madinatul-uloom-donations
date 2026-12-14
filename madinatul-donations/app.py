@@ -20,11 +20,13 @@ DB=os.getenv('DATABASE_PATH',str(ROOT/'donations.sqlite3'))
 BASE=os.getenv('PUBLIC_BASE_URL','http://localhost:8000').rstrip('/')
 KEY=os.getenv('STRIPE_SECRET_KEY',''); WEBHOOK=os.getenv('STRIPE_WEBHOOK_SECRET','')
 RECIPIENT='MADINATUL ULOOM INC'; ZELLE_CONTACT=os.getenv('ZELLE_RECIPIENT','madinatululoom1819@gmail.com'); ADMIN=os.getenv('ADMIN_PASSWORD','')
+TEST_MODE=KEY.startswith(('sk_test_','rk_test_'))
+LIVE_MODE=KEY.startswith(('sk_live_','rk_live_'))
 SECURE=BASE.startswith('https://'); LOCAL=urlparse(BASE).hostname in ('localhost','127.0.0.1')
-ZELLE_READY=os.getenv('ZELLE_ENABLED','').lower()=='true' and SECURE and not KEY.startswith('sk_test_') and (ROOT/'static/zelle-qr.png').is_file()
-STRIPE_READY=bool(KEY and WEBHOOK and (SECURE or (LOCAL and KEY.startswith('sk_test_'))))
+ZELLE_READY=os.getenv('ZELLE_ENABLED','').lower()=='true' and SECURE and LIVE_MODE and (ROOT/'static/zelle-qr.png').is_file()
+STRIPE_READY=bool((TEST_MODE or LIVE_MODE) and WEBHOOK and (SECURE or (LOCAL and TEST_MODE)))
 CAMPAIGN='gym-5000'; GOAL=500000
-SMTP_HOST=os.getenv('SMTP_HOST',''); SMTP_PORT=int(os.getenv('SMTP_PORT','587')); SMTP_USER=os.getenv('SMTP_USER',''); SMTP_PASSWORD=os.getenv('SMTP_PASSWORD',''); RECEIPT_FROM=os.getenv('RECEIPT_FROM',''); SMTP_READY=bool(SMTP_HOST and RECEIPT_FROM and not KEY.startswith('sk_test_'))
+SMTP_HOST=os.getenv('SMTP_HOST',''); SMTP_PORT=int(os.getenv('SMTP_PORT','587')); SMTP_USER=os.getenv('SMTP_USER',''); SMTP_PASSWORD=os.getenv('SMTP_PASSWORD',''); RECEIPT_FROM=os.getenv('RECEIPT_FROM',''); SMTP_READY=bool(SMTP_HOST and RECEIPT_FROM and not TEST_MODE)
 ENV=Environment(loader=FileSystemLoader(ROOT/'templates'),autoescape=select_autoescape(['html']))
 @contextmanager
 def db():
@@ -93,13 +95,13 @@ async def fields(request):
 def flash(request,text): return RedirectResponse('/?notice='+requests.utils.quote(text,safe='')+'#give',303)
 async def home(request):
     with db() as c: raised=total(c)
-    return page(request,'index.html',memo='Gym-'+secrets.token_hex(5).upper(),logo='/static/logo.jpg',room_a='/static/room-a.jpg',room_b='/static/room-b.jpg',raised_label=money(raised),percent=min(100,round(raised/GOAL*100,1)),preview=False,testmode=KEY.startswith('sk_test_'),message=request.query_params.get('notice','')[:250],stripe_ready=STRIPE_READY,zelle_ready=ZELLE_READY,zelle_recipient=RECIPIENT,zelle_contact=ZELLE_CONTACT,zelle_qr='/static/zelle-qr.png' if ZELLE_READY else '')
+    return page(request,'index.html',memo='Gym-'+secrets.token_hex(5).upper(),logo='/static/logo.jpg',room_a='/static/room-a.jpg',room_b='/static/room-b.jpg',raised_label=money(raised),percent=min(100,round(raised/GOAL*100,1)),preview=False,testmode=TEST_MODE,message=request.query_params.get('notice','')[:250],stripe_ready=STRIPE_READY,zelle_ready=ZELLE_READY,zelle_recipient=RECIPIENT,zelle_contact=ZELLE_CONTACT,zelle_qr='/static/zelle-qr.png' if ZELLE_READY else '')
 async def donate(request):
     try:
         f=await fields(request); cents=amount(f.get('amount')); method=f.get('method')
         if method=='zelle' and ZELLE_READY:
             name=f.get('name','').strip(); email=f.get('email','').strip(); memo=f.get('memo','')
-            if not name or len(name)>100 or not valid_email(email) or not re.fullmatch(r'Gym-[A-F0-9]{10}',memo): raise ValueError('Please enter your name and a valid email address to receive a thank-you email.')
+            if not name or len(name)>100 or (email and not valid_email(email)) or not re.fullmatch(r'Gym-[A-F0-9]{10}',memo): raise ValueError('Please enter your name and, if provided, a valid email address.')
             with db() as c:
                 c.execute('BEGIN IMMEDIATE')
                 existing=c.execute("SELECT id FROM donations WHERE method='zelle' AND reference=?",(memo,)).fetchone()
@@ -107,9 +109,7 @@ async def donate(request):
                 if c.execute("SELECT COUNT(*) FROM donations WHERE method='zelle' AND lower(email)=lower(?) AND datetime(created)>=datetime('now','-1 day')",(email,)).fetchone()[0]>=3: raise ValueError('Please contact the school office for assistance with additional submissions.')
                 donation_id=c.execute('INSERT INTO donations(method,amount,name,email,reference,status,created) VALUES(?,?,?,?,?,?,?)',('zelle',cents,name,email,memo,'pending',now())).lastrowid
                 row=c.execute('SELECT * FROM donations WHERE id=?',(donation_id,)).fetchone()
-            sent=await run_in_threadpool(send_acknowledgment,row)
-            with db() as c: c.execute('INSERT OR REPLACE INTO receipts VALUES(?,?,?)',(donation_id,'sent' if sent else 'unavailable',now()))
-            return flash(request,'JazakAllahu Khairan! Thank you for supporting our students. '+('A thank-you email has been sent to you.' if sent else 'Your contribution details have been recorded, but email delivery is unavailable at this time.'))
+            return flash(request,'JazakAllahu Khairan! Thank you for supporting our students. Your contribution details have been submitted.')
         if method=='stripe' and STRIPE_READY:
             params={'mode':'payment','success_url':BASE+'/?notice=JazakAllahu%20Khairan!%20Your%20receipt%20will%20be%20emailed%20after%20payment%20confirmation.#give','cancel_url':BASE+'/#give','line_items[0][price_data][currency]':'usd','line_items[0][price_data][product_data][name]':'Madinatul Uloom Recreation Center & Gym contribution','line_items[0][price_data][unit_amount]':str(cents),'line_items[0][quantity]':'1','metadata[campaign]':CAMPAIGN,'payment_intent_data[metadata][campaign]':CAMPAIGN}
             def checkout():
@@ -131,14 +131,14 @@ async def webhook(request):
     if len(raw)>1024*1024 or not valid_sig(raw,request.headers.get('stripe-signature','')): return PlainTextResponse('Invalid signature',400)
     try: event=json.loads(raw); obj=event['data']['object']
     except (ValueError,KeyError,TypeError): return PlainTextResponse('Invalid event',400)
-    if event.get('livemode') != KEY.startswith('sk_live_'): return PlainTextResponse('Mode mismatch',400)
+    if not (TEST_MODE or LIVE_MODE) or event.get('livemode') is not LIVE_MODE: return PlainTextResponse('Mode mismatch',400)
     if event.get('type') in ('checkout.session.completed','checkout.session.async_payment_succeeded') and obj.get('metadata',{}).get('campaign')==CAMPAIGN and obj.get('payment_status')=='paid' and obj.get('currency')=='usd' and obj.get('mode')=='payment':
         cents=obj.get('amount_total'); details=obj.get('customer_details') or {}
         if isinstance(cents,int) and 100<=cents<=5000000 and obj.get('id','').startswith('cs_'):
             with db() as c:
                 c.execute('INSERT OR IGNORE INTO donations(method,amount,name,email,reference,status,created) VALUES(?,?,?,?,?,?,?)',('stripe',cents,details.get('name') or '',details.get('email') or '',obj['id'],'confirmed',now()))
                 donation_id=c.execute('SELECT id FROM donations WHERE method=? AND reference=?',('stripe',obj['id'])).fetchone()[0]
-            await run_in_threadpool(deliver_receipt,donation_id)
+            # Card receipts are handled by the payment provider's receipt settings.
     return PlainTextResponse('OK')
 def authorized(request):
     if len(ADMIN)<16 or not (SECURE or LOCAL): return False
@@ -151,7 +151,7 @@ async def admin(request):
     if not authorized(request): return challenge()
     with db() as c:
         rows=c.execute('SELECT donations.*,receipts.status AS receipt_status FROM donations LEFT JOIN receipts ON receipts.donation_id=donations.id ORDER BY donations.id DESC').fetchall(); raised=total(c)
-    return page(request,'admin.html',rows=rows,raised=money(raised),pending=sum(r['status']=='pending' for r in rows),smtp_ready=SMTP_READY,money=money,notice=request.query_params.get('notice','')[:200],testmode=KEY.startswith('sk_test_'))
+    return page(request,'admin.html',rows=rows,raised=money(raised),pending=sum(r['status']=='pending' for r in rows),smtp_ready=SMTP_READY,money=money,notice=request.query_params.get('notice','')[:200],testmode=TEST_MODE)
 async def admin_change(request):
     if not authorized(request): return challenge()
     try:
@@ -162,7 +162,7 @@ async def admin_change(request):
             elif action=='receipt':
                 send_id=int(f['id']); email=f.get('email','').strip()
                 if not valid_email(email): raise ValueError('Enter a valid donor email.')
-                if not c.execute("UPDATE donations SET email=? WHERE id=? AND status='confirmed' AND method!='zelle' AND NOT EXISTS(SELECT 1 FROM receipts WHERE donation_id=? AND status IN ('sent','sending'))",(email,send_id,send_id)).rowcount: raise ValueError('Receipt already sent or not eligible.')
+                if not c.execute("UPDATE donations SET email=? WHERE id=? AND status='confirmed' AND method IN ('cash','check') AND NOT EXISTS(SELECT 1 FROM receipts WHERE donation_id=? AND status IN ('sent','sending'))",(email,send_id,send_id)).rowcount: raise ValueError('Receipt already sent or not eligible.')
                 c.execute("UPDATE receipts SET status='pending' WHERE donation_id=? AND status='review'",(send_id,))
             elif action=='reverse': c.execute("UPDATE donations SET status='reversed' WHERE id=? AND status='confirmed'",(int(f['id']),))
             elif action=='offline':
@@ -188,4 +188,4 @@ async def export(request):
 app=Starlette(routes=[Route('/',home),Route('/donate',donate,methods=['POST']),Route('/stripe/webhook',webhook,methods=['POST']),Route('/admin',admin),Route('/admin/change',admin_change,methods=['POST']),Route('/admin/export.csv',export),Mount('/static',StaticFiles(directory=ROOT/'static'))])
 @app.middleware('http')
 async def headers(request,call_next):
-    response=await call_next(request); response.headers['X-Content-Type-Options']='nosniff'; response.headers['X-Frame-Options']='DENY'; response.headers['Referrer-Policy']='no-referrer'; response.headers['Content-Security-Policy']="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://checkout.stripe.com"; return response
+    response=await call_next(request); response.headers['X-Robots-Tag']='noindex, nofollow'; response.headers['X-Content-Type-Options']='nosniff'; response.headers['X-Frame-Options']='DENY'; response.headers['Referrer-Policy']='no-referrer'; response.headers['Content-Security-Policy']="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://checkout.stripe.com"; return response
