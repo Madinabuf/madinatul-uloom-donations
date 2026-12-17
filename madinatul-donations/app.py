@@ -26,7 +26,8 @@ LIVE_MODE=CARD_ENABLED and KEY.startswith(('sk_live_','rk_live_'))
 SECURE=BASE.startswith('https://'); LOCAL=urlparse(BASE).hostname in ('localhost','127.0.0.1')
 ZELLE_READY=os.getenv('ZELLE_ENABLED','').lower()=='true' and SECURE and (LIVE_MODE or not CARD_ENABLED) and (ROOT/'static/zelle-qr.png').is_file()
 STRIPE_READY=bool((TEST_MODE or LIVE_MODE) and WEBHOOK and (SECURE or (LOCAL and TEST_MODE)))
-CAMPAIGN='gym-5000'; GOAL=500000
+# Keep the existing campaign ID for previously created checkout sessions and webhook retries.
+CAMPAIGN='gym-5000'; GOAL=400000
 SMTP_HOST=os.getenv('SMTP_HOST',''); SMTP_PORT=int(os.getenv('SMTP_PORT','587')); SMTP_USER=os.getenv('SMTP_USER',''); SMTP_PASSWORD=os.getenv('SMTP_PASSWORD',''); RECEIPT_FROM=os.getenv('RECEIPT_FROM',''); SMTP_READY=bool(SMTP_HOST and RECEIPT_FROM and not TEST_MODE)
 ENV=Environment(loader=FileSystemLoader(ROOT/'templates'),autoescape=select_autoescape(['html']))
 @contextmanager
@@ -59,7 +60,7 @@ def deliver_receipt(donation_id):
     try:
         msg=EmailMessage(); msg['From']=RECEIPT_FROM; msg['To']=row['email']; msg['Subject']='Your contribution receipt | Madinatul Uloom'
         method={'stripe':'Credit / Debit Card','zelle':'Zelle','cash':'Cash','check':'Check'}.get(row['method'],'Contribution')
-        msg.set_content(f"Assalamu Alaikum,\n\nJazakAllahu Khairan for your generous support of Madinatul Uloom. We are pleased to confirm receipt of your contribution towards our Recreation Center & Gym. Your generosity helps create a welcoming space for our students to play, exercise and recharge.\n\nAmount: {money(row['amount'])} USD\nPayment method: {method}\nReceipt number: MU-GYM-{row['id']}\nDate recorded (UTC): {row['created'][:10]}\n\nMay Allah accept your generosity and reward you abundantly.\n\nWith sincere gratitude,\n\nMadinatul Uloom Inc\n2010 Clinton St, Buffalo, NY 14206\n(716) 292-5956\n\nThis is a payment acknowledgment, not a determination of tax deductibility.")
+        msg.set_content(f"Assalamu Alaikum,\n\nJazakAllahu Khairan for your generous support of Madinatul Uloom. We are pleased to confirm receipt of your contribution towards our Recreation Center. Your generosity helps create a welcoming space for our students to play, relax and recharge.\n\nAmount: {money(row['amount'])} USD\nPayment method: {method}\nReceipt number: MU-GYM-{row['id']}\nDate recorded (UTC): {row['created'][:10]}\n\nMay Allah accept your generosity and reward you abundantly.\n\nWith sincere gratitude,\n\nMadinatul Uloom Inc\n2010 Clinton St, Buffalo, NY 14206\n(716) 292-5956\n\nThis is a payment acknowledgment, not a determination of tax deductibility.")
         with smtplib.SMTP(SMTP_HOST,SMTP_PORT,timeout=12) as smtp:
             smtp.starttls(context=ssl.create_default_context())
             if SMTP_USER: smtp.login(SMTP_USER,SMTP_PASSWORD)
@@ -74,7 +75,7 @@ def send_acknowledgment(row):
     if not SMTP_READY: return False
     try:
         msg=EmailMessage(); msg['From']=RECEIPT_FROM; msg['To']=row['email']; msg['Subject']='Thank you for supporting our students | Madinatul Uloom'
-        msg.set_content(f"Assalamu Alaikum, {row['name']},\n\nJazakAllahu Khairan for your generosity and for supporting our Recreation Center & Gym. We have received your Zelle contribution submission of {money(row['amount'])}.\n\nReference: {row['reference']}\n\nThis email acknowledges the contribution details you submitted. No further action is needed at this time.\n\nMay Allah accept your generosity and reward you abundantly.\n\nWith gratitude,\nMadinatul Uloom Inc\n2010 Clinton St, Buffalo, NY 14206\n(716) 292-5956")
+        msg.set_content(f"Assalamu Alaikum, {row['name']},\n\nJazakAllahu Khairan for your generosity and for supporting our Recreation Center. We have received your Zelle contribution submission of {money(row['amount'])}.\n\nReference: {row['reference']}\n\nThis email acknowledges the contribution details you submitted. No further action is needed at this time.\n\nMay Allah accept your generosity and reward you abundantly.\n\nWith gratitude,\nMadinatul Uloom Inc\n2010 Clinton St, Buffalo, NY 14206\n(716) 292-5956")
         with smtplib.SMTP(SMTP_HOST,SMTP_PORT,timeout=12) as smtp:
             smtp.starttls(context=ssl.create_default_context())
             if SMTP_USER: smtp.login(SMTP_USER,SMTP_PASSWORD)
@@ -96,13 +97,13 @@ async def fields(request):
 def flash(request,text): return RedirectResponse('/?notice='+requests.utils.quote(text,safe='')+'#give',303)
 async def home(request):
     with db() as c: raised=total(c)
-    return page(request,'index.html',memo='Gym-'+secrets.token_hex(5).upper(),logo='/static/logo.jpg',room_a='/static/room-a.jpg',room_b='/static/room-b.jpg',raised_label=money(raised),percent=min(100,round(raised/GOAL*100,1)),preview=False,testmode=TEST_MODE,message=request.query_params.get('notice','')[:250],stripe_ready=STRIPE_READY,zelle_ready=ZELLE_READY,zelle_recipient=RECIPIENT,zelle_contact=ZELLE_CONTACT,zelle_qr='/static/zelle-qr.png' if ZELLE_READY else '')
+    return page(request,'index.html',memo='Rec-'+secrets.token_hex(5).upper(),logo='/static/logo.jpg',room_a='/static/room-a.jpg',room_b='/static/room-b.jpg',raised_label=money(raised),goal_label=f'${GOAL/100:,.0f}',percent=min(100,round(raised/GOAL*100,2)),preview=False,testmode=TEST_MODE,message=request.query_params.get('notice','')[:250],stripe_ready=STRIPE_READY,zelle_ready=ZELLE_READY,zelle_recipient=RECIPIENT,zelle_contact=ZELLE_CONTACT,zelle_qr='/static/zelle-qr.png' if ZELLE_READY else '')
 async def donate(request):
     try:
         f=await fields(request); cents=amount(f.get('amount')); method=f.get('method')
         if method=='zelle' and ZELLE_READY:
             name=f.get('name','').strip(); email=f.get('email','').strip(); memo=f.get('memo','')
-            if not name or len(name)>100 or (email and not valid_email(email)) or not re.fullmatch(r'Gym-[A-F0-9]{10}',memo): raise ValueError('Please enter your name and, if provided, a valid email address.')
+            if not name or len(name)>100 or (email and not valid_email(email)) or not re.fullmatch(r'(?:Gym|Rec)-[A-F0-9]{10}',memo): raise ValueError('Please enter your name and, if provided, a valid email address.')
             with db() as c:
                 c.execute('BEGIN IMMEDIATE')
                 existing=c.execute("SELECT id FROM donations WHERE method='zelle' AND reference=?",(memo,)).fetchone()
@@ -112,7 +113,7 @@ async def donate(request):
                 row=c.execute('SELECT * FROM donations WHERE id=?',(donation_id,)).fetchone()
             return flash(request,'JazakAllahu Khairan! Thank you for supporting our students. Your contribution details have been submitted.')
         if method=='stripe' and STRIPE_READY:
-            params={'mode':'payment','success_url':BASE+'/?notice=JazakAllahu%20Khairan!%20Your%20receipt%20will%20be%20emailed%20after%20payment%20confirmation.#give','cancel_url':BASE+'/#give','line_items[0][price_data][currency]':'usd','line_items[0][price_data][product_data][name]':'Madinatul Uloom Recreation Center & Gym contribution','line_items[0][price_data][unit_amount]':str(cents),'line_items[0][quantity]':'1','metadata[campaign]':CAMPAIGN,'payment_intent_data[metadata][campaign]':CAMPAIGN}
+            params={'mode':'payment','success_url':BASE+'/?notice=JazakAllahu%20Khairan!%20Your%20receipt%20will%20be%20emailed%20after%20payment%20confirmation.#give','cancel_url':BASE+'/#give','line_items[0][price_data][currency]':'usd','line_items[0][price_data][product_data][name]':'Madinatul Uloom Recreation Center contribution','line_items[0][price_data][unit_amount]':str(cents),'line_items[0][quantity]':'1','metadata[campaign]':CAMPAIGN,'payment_intent_data[metadata][campaign]':CAMPAIGN}
             def checkout():
                 r=requests.post('https://api.stripe.com/v1/checkout/sessions',auth=(KEY,''),data=params,timeout=15); r.raise_for_status(); return r.json()['url']
             url=await run_in_threadpool(checkout)
@@ -152,7 +153,7 @@ async def admin(request):
     if not authorized(request): return challenge()
     with db() as c:
         rows=c.execute('SELECT donations.*,receipts.status AS receipt_status FROM donations LEFT JOIN receipts ON receipts.donation_id=donations.id ORDER BY donations.id DESC').fetchall(); raised=total(c)
-    return page(request,'admin.html',rows=rows,raised=money(raised),pending=sum(r['status']=='pending' for r in rows),smtp_ready=SMTP_READY,money=money,notice=request.query_params.get('notice','')[:200],testmode=TEST_MODE)
+    return page(request,'admin.html',rows=rows,raised=money(raised),goal_label=f'${GOAL/100:,.0f}',pending=sum(r['status']=='pending' for r in rows),smtp_ready=SMTP_READY,money=money,notice=request.query_params.get('notice','')[:200],testmode=TEST_MODE)
 async def admin_change(request):
     if not authorized(request): return challenge()
     try:
